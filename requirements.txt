@@ -4,3 +4,7 @@ matplotlib
 seaborn
 pillow
 opencv-python
+tensorflow
+torch
+torchvision
+transformers
