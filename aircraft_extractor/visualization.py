@@ -67,3 +67,59 @@ def visualize_detections(
 
     plt.tight_layout()
     plt.show()
+
+
+def compare_nms(
+    image,
+    detections_before,
+    detections_after,
+    iou_threshold,
+    figsize=(18, 9),
+):
+    """
+    Display detections before and after NMS side by side.
+    """
+
+    fig, axes = plt.subplots(1, 2, figsize=figsize)
+
+    comparisons = [
+        (axes[0], detections_before, "Before NMS"),
+        (axes[1], detections_after, f"After NMS (IoU={iou_threshold})"),
+    ]
+
+    for ax, detections, title in comparisons:
+
+        ax.imshow(image)
+
+        for detection in detections:
+
+            x1, y1, x2, y2 = detection["bbox"]
+
+            rect = patches.Rectangle(
+                (x1, y1),
+                x2 - x1,
+                y2 - y1,
+                linewidth=2,
+                edgecolor="lime",
+                facecolor="none",
+            )
+
+            ax.add_patch(rect)
+
+            ax.text(
+                x1,
+                max(0, y1 - 5),
+                f'{detection["confidence"]:.2f}',
+                color="white",
+                fontsize=9,
+                bbox=dict(facecolor="green", alpha=0.8),
+            )
+
+        ax.set_title(
+            f"{title}\nDetections: {len(detections)}"
+        )
+
+        ax.axis("off")
+
+    plt.tight_layout()
+    plt.show()
