@@ -93,11 +93,14 @@ def apply_nms(
     """
     Apply Non-Maximum Suppression to remove duplicate detections.
 
-    Detections with higher confidence are prioritized.
+    Detections are sorted by confidence, highest first. Overlapping
+    detections are suppressed when their IoU exceeds the threshold.
 
     Args:
         detections: List of detection dictionaries.
         iou_threshold: Maximum allowed IoU between retained boxes.
+        class_agnostic: If True, suppress overlapping boxes regardless
+            of their labels. If False, compare only boxes with matching labels.
 
     Returns:
         List of detections after NMS.
