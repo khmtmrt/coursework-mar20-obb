@@ -24,7 +24,7 @@ class AircraftDetector:
         box_threshold: float = 0.30,
         text_threshold: float = 0.25,
         device: str = "auto",
-        prompts: tuple = ("airplane", "aircraft"),
+        prompts: tuple = ("airplane",),
     ):
         """
         Initialize the Grounding DINO model.
