@@ -1,11 +1,16 @@
 """Visualization helpers for aircraft segmentation masks."""
 
+import sys
 from pathlib import Path
 from typing import Optional, Sequence, Union
 
 import matplotlib
 
-matplotlib.use("Agg")
+if (
+    "ipykernel" not in sys.modules
+    and "inline" not in matplotlib.get_backend().lower()
+):
+    matplotlib.use("Agg")
 
 import matplotlib.pyplot as plt
 import numpy as np
