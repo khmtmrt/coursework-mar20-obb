@@ -197,9 +197,11 @@ class AircraftDetector:
         boxes = result["boxes"].cpu().numpy()
         scores = result["scores"].cpu().numpy()
 
-        # Transformers versions may expose text labels under
-        # either "text_labels" or "labels".
-        labels = result.get("text_labels", result.get("labels", []))
+        # Retrieve string labels without triggering the FutureWarning
+        if "text_labels" in result:
+            labels = result["text_labels"]
+        else:
+            labels = result["labels"]
 
         for box, score, label in zip(boxes, scores, labels):
 
