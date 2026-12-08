@@ -1,4 +1,4 @@
-
+from typing import Literal
 from pathlib import Path
 
 import numpy as np
@@ -24,13 +24,14 @@ class AircraftExtractionPipeline:
 
     def __init__(
         self,
-        box_threshold=0.30,
-        text_threshold=0.25,
-        padding_ratio=0.10,
-        min_box_width=10,
-        min_box_height=10,
-        nms_threshold=0.70,
-        detector=None
+        box_threshold: float = 0.30,
+        text_threshold: float = 0.25,
+        padding_ratio: float = 0.10,
+        min_box_width: int = 10,
+        min_box_height: int = 10,
+        nms_threshold: float = 0.70,
+        detector: AircraftDetector | None = None,
+        model_size: Literal["tiny", "base"] = "base"
     ):
         """
         Args:
@@ -55,7 +56,8 @@ class AircraftExtractionPipeline:
         # Initialize Grounding DINO only once
         self.detector = detector or AircraftDetector(
             box_threshold=box_threshold,
-            text_threshold=text_threshold
+            text_threshold=text_threshold,
+            model_size=model_size
         )
 
         # Initialize crop extractor
