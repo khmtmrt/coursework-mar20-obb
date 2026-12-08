@@ -59,9 +59,7 @@ def visualize_detections(
             ),
         )
 
-    ax.set_title(
-        f"{title} | Total detections: {len(detections)}"
-    )
+    ax.set_title(title)
 
     ax.axis("off")
 
