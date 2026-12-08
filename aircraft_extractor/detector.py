@@ -1,6 +1,5 @@
-
 from pathlib import Path
-from typing import Union
+from typing import Union, Literal
 
 import numpy as np
 import torch
@@ -21,7 +20,7 @@ class AircraftDetector:
 
     def __init__(
         self,
-        model_name: str = "IDEA-Research/grounding-dino-tiny",
+        model_size: Literal["tiny", "base"] = "base",
         box_threshold: float = 0.30,
         text_threshold: float = 0.25,
         device: str = "auto",
@@ -47,7 +46,7 @@ class AircraftDetector:
         if not prompts:
             raise ValueError("At least one detection prompt is required.")
 
-        self.model_name = model_name
+        self.model_name = f"IDEA-Research/grounding-dino-{model_size}"
         self.box_threshold = box_threshold
         self.text_threshold = text_threshold
         self.prompts = prompts
@@ -57,14 +56,14 @@ class AircraftDetector:
         # Grounding DINO uses periods to separate text categories.
         self.text_prompt = " . ".join(prompts) + " ."
 
-        print(f"Loading Grounding DINO: {model_name}")
+        print(f"Loading Grounding DINO: {self.model_name}")
         print(f"Using device: {self.device}")
 
         # Load image processor and model.
-        self.processor = AutoProcessor.from_pretrained(model_name)
+        self.processor = AutoProcessor.from_pretrained(self.model_name)
 
         self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
-            model_name
+            self.model_name
         ).to(self.device)
 
         self.model.eval()
