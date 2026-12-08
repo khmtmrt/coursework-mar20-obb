@@ -88,6 +88,7 @@ def calculate_iou(
 def apply_nms(
     detections: list[dict],
     iou_threshold: float = 0.70,
+    class_agnostic: bool = True,
 ) -> list[dict]:
     """
     Apply Non-Maximum Suppression to remove duplicate detections.
@@ -128,8 +129,11 @@ def apply_nms(
 
         for detection in sorted_detections:
 
-            # Compare only detections of the same class.
-            if detection["label"] != current["label"]:
+            # Compare detections 
+            if (
+                not class_agnostic
+                and detection["label"] != current["label"]
+            ):
                 remaining_detections.append(detection)
                 continue
 
@@ -154,6 +158,7 @@ def filter_detections(
     min_box_width: int = 10,
     min_box_height: int = 10,
     nms_threshold: float = 0.70,
+    class_agnostic: bool = True
 ) -> list[dict]:
     """
     Validate and filter Grounding DINO detections.
@@ -210,6 +215,7 @@ def filter_detections(
     filtered_detections = apply_nms(
         valid_detections,
         iou_threshold=nms_threshold,
+        class_agnostic=class_agnostic
     )
 
     return filtered_detections
