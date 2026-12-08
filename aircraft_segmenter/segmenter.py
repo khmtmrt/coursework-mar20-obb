@@ -1,7 +1,8 @@
 """SAM2-based aircraft segmentation for cropped satellite images."""
 
+import json
 from pathlib import Path
-from typing import Any, Optional, Union
+from typing import Any, Optional, Sequence, Union
 
 import numpy as np
 import torch
@@ -147,29 +148,77 @@ class AircraftSegmenter:
         )
 
     def _build_prompts(
-        self, width: int, height: int
+        self,
+        width: int,
+        height: int,
+        box: Optional[Sequence[float]] = None,
     ) -> tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
         """Build box and optional center point prompts for the crop."""
-        dx = width * self.padding_ratio
-        dy = height * self.padding_ratio
+        if box is not None:
+            if len(box) != 4:
+                raise ValueError(
+                    f"Expected 4 coordinates in box, got {len(box)}."
+                )
+            x_min, y_min, x_max, y_max = [float(v) for v in box]
+        else:
+            dx = width * self.padding_ratio
+            dy = height * self.padding_ratio
 
-        x_min = max(0.0, dx)
-        y_min = max(0.0, dy)
-        x_max = max(x_min + 1.0, width - dx)
-        y_max = max(y_min + 1.0, height - dy)
+            x_min = max(0.0, dx)
+            y_min = max(0.0, dy)
+            x_max = max(x_min + 1.0, width - dx)
+            y_max = max(y_min + 1.0, height - dy)
 
-        box = np.array([x_min, y_min, x_max, y_max], dtype=np.float32)
+        box_arr = np.array([x_min, y_min, x_max, y_max], dtype=np.float32)
 
         if not self.use_center_point:
-            return box, None, None
+            return box_arr, None, None
 
-        point_coords = np.array([[width / 2.0, height / 2.0]], dtype=np.float32)
+        center_x = (x_min + x_max) / 2.0
+        center_y = (y_min + y_max) / 2.0
+        point_coords = np.array([[center_x, center_y]], dtype=np.float32)
         point_labels = np.array([1], dtype=np.int32)
-        return box, point_coords, point_labels
+        return box_arr, point_coords, point_labels
+
+    def _predict_mask(
+        self,
+        rgb_image: np.ndarray,
+        box: Optional[Sequence[float]] = None,
+        apply_postprocessing: bool = True,
+    ) -> tuple[np.ndarray, float]:
+        """Run SAM2 prediction on an RGB array and return (binary_mask, score)."""
+        height, width = rgb_image.shape[:2]
+        box_arr, point_coords, point_labels = self._build_prompts(
+            width, height, box=box
+        )
+
+        with torch.inference_mode():
+            self.predictor.set_image(rgb_image)
+            masks, scores, _ = self.predictor.predict(
+                point_coords=point_coords,
+                point_labels=point_labels,
+                box=box_arr[None, :],
+                multimask_output=False,
+            )
+
+        best_idx = int(np.argmax(scores)) if len(scores) > 1 else 0
+        best_score = float(scores[best_idx])
+        raw_mask = np.squeeze(masks[best_idx])
+        binary_mask = np.where(raw_mask > 0, 255, 0).astype(np.uint8)
+
+        if apply_postprocessing:
+            binary_mask = clean_mask(
+                binary_mask,
+                min_area=self.min_mask_area,
+                keep_largest=self.keep_largest,
+            )
+
+        return binary_mask, best_score
 
     def segment(
         self,
         image: Union[str, Path, Image.Image, np.ndarray],
+        box: Optional[Sequence[float]] = None,
         apply_postprocessing: bool = True,
     ) -> np.ndarray:
         """
@@ -177,36 +226,54 @@ class AircraftSegmenter:
 
         Args:
             image: Input crop (path, PIL Image, or NumPy array).
+            box: Optional crop-relative bounding box ``[x_min, y_min, x_max, y_max]``.
+                If omitted, uses the full crop inset by ``padding_ratio``.
             apply_postprocessing: Whether to clean the raw predicted mask.
 
         Returns:
             Binary uint8 mask of shape (H, W) with values 0 and 255.
         """
         rgb_image = self._prepare_image(image)
-        height, width = rgb_image.shape[:2]
-        box, point_coords, point_labels = self._build_prompts(width, height)
+        mask, _ = self._predict_mask(
+            rgb_image,
+            box=box,
+            apply_postprocessing=apply_postprocessing,
+        )
+        return mask
 
-        with torch.inference_mode():
-            self.predictor.set_image(rgb_image)
-            masks, scores, _ = self.predictor.predict(
-                point_coords=point_coords,
-                point_labels=point_labels,
-                box=box[None, :],
-                multimask_output=False,
+    def segment_crops(
+        self,
+        crops: Sequence[dict[str, Any]],
+        apply_postprocessing: bool = True,
+    ) -> list[dict[str, Any]]:
+        """
+        Segment a list of crop dictionaries from ``AircraftExtractionPipeline``.
+
+        Each item must contain ``"image"`` (RGB NumPy array or PIL Image) and
+        ``"bbox"`` (crop-relative ``[x_min, y_min, x_max, y_max]``).
+
+        Args:
+            crops: Sequence of crop dictionaries produced by Stage 1.
+            apply_postprocessing: Whether to clean each predicted mask.
+
+        Returns:
+            List of updated crop dictionaries with ``"mask"`` (binary uint8
+            array, 0/255) and ``"mask_score"`` (float) added.
+        """
+        results: list[dict[str, Any]] = []
+        for item in crops:
+            rgb_image = self._prepare_image(item["image"])
+            mask, score = self._predict_mask(
+                rgb_image,
+                box=item.get("bbox"),
+                apply_postprocessing=apply_postprocessing,
             )
+            updated = dict(item)
+            updated["mask"] = mask
+            updated["mask_score"] = score
+            results.append(updated)
 
-        best_idx = int(np.argmax(scores)) if len(scores) > 1 else 0
-        raw_mask = np.squeeze(masks[best_idx])
-        binary_mask = np.where(raw_mask > 0, 255, 0).astype(np.uint8)
-
-        if apply_postprocessing:
-            return clean_mask(
-                binary_mask,
-                min_area=self.min_mask_area,
-                keep_largest=self.keep_largest,
-            )
-
-        return binary_mask
+        return results
 
     def segment_folder(
         self,
@@ -259,3 +326,54 @@ class AircraftSegmenter:
             saved_paths.append(mask_path)
 
         return saved_paths
+
+
+def save_segmentation_dataset(
+    results: Sequence[dict[str, Any]],
+    output_dir: Union[str, Path],
+) -> Path:
+    """
+    Save segmented crops, binary PNG masks, and metadata JSON to disk.
+
+    Args:
+        results: Sequence of crop dictionaries returned by ``segment_crops``.
+        output_dir: Target dataset directory.
+
+    Returns:
+        Path to the saved ``metadata.json`` file.
+    """
+    out_path = Path(output_dir)
+    crops_dir = out_path / "crops"
+    masks_dir = out_path / "masks"
+    crops_dir.mkdir(parents=True, exist_ok=True)
+    masks_dir.mkdir(parents=True, exist_ok=True)
+
+    metadata_records: list[dict[str, Any]] = []
+    for item in results:
+        crop_id = str(item["crop_id"])
+        crop_rel = f"crops/{crop_id}.png"
+        mask_rel = f"masks/{crop_id}.png"
+
+        rgb_image = AircraftSegmenter._prepare_image(item["image"])
+        Image.fromarray(rgb_image, mode="RGB").save(out_path / crop_rel)
+
+        mask = np.asarray(item["mask"], dtype=np.uint8)
+        Image.fromarray(mask, mode="L").save(out_path / mask_rel)
+
+        record = {
+            key: value
+            for key, value in item.items()
+            if key not in ("image", "mask")
+        }
+        record["crop_path"] = crop_rel
+        record["mask_path"] = mask_rel
+        if "mask_score" in record:
+            record["mask_score"] = float(record["mask_score"])
+
+        metadata_records.append(record)
+
+    metadata_path = out_path / "metadata.json"
+    with metadata_path.open("w", encoding="utf-8") as f:
+        json.dump(metadata_records, f, indent=2, ensure_ascii=False)
+
+    return metadata_path

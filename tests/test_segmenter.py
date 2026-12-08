@@ -1,5 +1,6 @@
 """Unit tests for the aircraft_segmenter package using a mocked SAM2 predictor."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ from aircraft_segmenter import (
     clean_mask,
     overlay_mask,
     plot_segmentation_grid,
+    save_segmentation_dataset,
 )
 
 
@@ -148,6 +150,109 @@ class TestAircraftSegmenter(unittest.TestCase):
             )
             self.assertTrue(grid_path.is_file())
             matplotlib.pyplot.close(fig)
+
+    def test_segment_crops_uses_exact_bbox_prompt_and_returns_metadata(self) -> None:
+        height, width = 60, 80
+        crop_img = np.full((height, width, 3), 150, dtype=np.uint8)
+        raw_mask = np.zeros((height, width), dtype=np.uint8)
+        raw_mask[10:50, 12:68] = 1
+
+        predictor = _DummyPredictor(raw_mask)
+        segmenter = AircraftSegmenter(
+            device="cpu",
+            use_center_point=True,
+            predictor=predictor,
+        )
+
+        crops = [
+            {
+                "crop_id": "125_aircraft_001",
+                "original_image": "125.jpg",
+                "image": crop_img,
+                "bbox": [10, 8, 70, 52],
+                "original_bbox": [110, 208, 170, 252],
+                "crop_coordinates": [100, 200, 180, 260],
+                "confidence": 0.91,
+                "label": "airplane",
+            }
+        ]
+
+        results = segmenter.segment_crops(crops)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res["crop_id"], "125_aircraft_001")
+        self.assertEqual(res["mask"].shape, (height, width))
+        self.assertEqual(res["mask"].dtype, np.uint8)
+        self.assertTrue(set(np.unique(res["mask"])).issubset({0, 255}))
+        self.assertAlmostEqual(res["mask_score"], 0.98, places=5)
+
+        kwargs = predictor.last_predict_kwargs
+        np.testing.assert_allclose(kwargs["box"], [[10.0, 8.0, 70.0, 52.0]])
+        np.testing.assert_allclose(kwargs["point_coords"], [[40.0, 30.0]])
+        np.testing.assert_array_equal(kwargs["point_labels"], [1])
+
+    def test_save_segmentation_dataset_writes_crops_masks_and_json(self) -> None:
+        height, width = 40, 50
+        crop_img = np.full((height, width, 3), 90, dtype=np.uint8)
+        raw_mask = np.zeros((height, width), dtype=np.uint8)
+        raw_mask[5:35, 10:40] = 1
+
+        segmenter = AircraftSegmenter(
+            device="cpu", predictor=_DummyPredictor(raw_mask)
+        )
+        crops = [
+            {
+                "crop_id": "img1_aircraft_001",
+                "original_image": "img1.jpg",
+                "image": crop_img,
+                "bbox": [5, 5, 45, 35],
+                "original_bbox": [105, 105, 145, 135],
+                "crop_coordinates": [100, 100, 150, 140],
+                "confidence": 0.87,
+                "label": "aircraft",
+            }
+        ]
+        results = segmenter.segment_crops(crops)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            metadata_path = save_segmentation_dataset(results, out_dir)
+
+            self.assertEqual(metadata_path, out_dir / "metadata.json")
+            self.assertTrue(metadata_path.is_file())
+
+            saved_crop = out_dir / "crops" / "img1_aircraft_001.png"
+            saved_mask = out_dir / "masks" / "img1_aircraft_001.png"
+            self.assertTrue(saved_crop.is_file())
+            self.assertTrue(saved_mask.is_file())
+
+            with Image.open(saved_crop) as c_img:
+                self.assertEqual(c_img.mode, "RGB")
+                self.assertEqual(c_img.size, (width, height))
+            with Image.open(saved_mask) as m_img:
+                self.assertEqual(m_img.mode, "L")
+                self.assertEqual(m_img.size, (width, height))
+                m_arr = np.asarray(m_img)
+                self.assertTrue(set(np.unique(m_arr)).issubset({0, 255}))
+
+            with metadata_path.open("r", encoding="utf-8") as f:
+                records = json.load(f)
+
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertNotIn("image", rec)
+            self.assertNotIn("mask", rec)
+            self.assertEqual(rec["crop_id"], "img1_aircraft_001")
+            self.assertEqual(rec["original_image"], "img1.jpg")
+            self.assertEqual(rec["bbox"], [5, 5, 45, 35])
+            self.assertEqual(rec["original_bbox"], [105, 105, 145, 135])
+            self.assertEqual(rec["crop_coordinates"], [100, 100, 150, 140])
+            self.assertEqual(rec["confidence"], 0.87)
+            self.assertEqual(rec["label"], "aircraft")
+            self.assertEqual(rec["crop_path"], "crops/img1_aircraft_001.png")
+            self.assertEqual(rec["mask_path"], "masks/img1_aircraft_001.png")
+            self.assertAlmostEqual(rec["mask_score"], 0.98, places=5)
 
 
 if __name__ == "__main__":
