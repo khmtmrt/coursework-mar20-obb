@@ -1,0 +1,259 @@
+"""Unit tests for the aircraft_segmenter package using a mocked SAM2 predictor."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import matplotlib
+import numpy as np
+from PIL import Image
+
+matplotlib.use("Agg")
+
+from aircraft_segmenter import (
+    AircraftSegmenter,
+    clean_mask,
+    overlay_mask,
+    plot_segmentation_grid,
+    save_segmentation_dataset,
+)
+
+
+class _DummyPredictor:
+    """Minimal mock of SAM2ImagePredictor returning a deterministic mask."""
+
+    def __init__(self, raw_mask: np.ndarray) -> None:
+        self._raw_mask = raw_mask
+        self.last_image = None
+        self.last_predict_kwargs = None
+
+    def set_image(self, image: np.ndarray) -> None:
+        self.last_image = image
+
+    def predict(self, **kwargs):
+        self.last_predict_kwargs = kwargs
+        masks = np.expand_dims(self._raw_mask, axis=0)
+        scores = np.array([0.98], dtype=np.float32)
+        logits = np.zeros_like(masks, dtype=np.float32)
+        return masks, scores, logits
+
+
+class TestAircraftSegmenter(unittest.TestCase):
+    """Tests for AircraftSegmenter, postprocessing, and visualization."""
+
+    def test_segment_returns_binary_uint8_mask_with_matching_shape(self) -> None:
+        height, width = 64, 80
+        crop = np.full((height, width, 3), 120, dtype=np.uint8)
+
+        raw_mask = np.zeros((height, width), dtype=np.float32)
+        raw_mask[16:48, 20:60] = 1.0  # Main aircraft component (32x40 = 1280 px)
+        raw_mask[2:5, 2:5] = 1.0  # Small noise component (3x3 = 9 px)
+
+        predictor = _DummyPredictor(raw_mask)
+        segmenter = AircraftSegmenter(
+            device="cpu",
+            padding_ratio=0.1,
+            use_center_point=True,
+            min_mask_area=50,
+            keep_largest=True,
+            predictor=predictor,
+        )
+
+        mask = segmenter.segment(crop, apply_postprocessing=True)
+
+        self.assertEqual(mask.shape, (height, width))
+        self.assertEqual(mask.dtype, np.uint8)
+        self.assertTrue(set(np.unique(mask)).issubset({0, 255}))
+        self.assertEqual(int(mask[30, 40]), 255)
+        self.assertEqual(int(mask[3, 3]), 0)
+
+        # Verify prompts passed to SAM2ImagePredictor
+        kwargs = predictor.last_predict_kwargs
+        self.assertIsNotNone(kwargs["box"])
+        self.assertEqual(kwargs["box"].shape, (1, 4))
+        np.testing.assert_allclose(
+            kwargs["point_coords"], [[width / 2.0, height / 2.0]], rtol=1e-5
+        )
+        np.testing.assert_array_equal(kwargs["point_labels"], [1])
+
+    def test_segment_folder_saves_binary_pngs_with_preserved_names(self) -> None:
+        height, width = 48, 48
+        raw_mask = np.zeros((height, width), dtype=bool)
+        raw_mask[10:38, 10:38] = True
+
+        predictor = _DummyPredictor(raw_mask)
+        segmenter = AircraftSegmenter(device="cpu", predictor=predictor)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            input_dir = tmp_path / "crops"
+            output_dir = tmp_path / "masks"
+            input_dir.mkdir()
+
+            crop_names = ["crop_001.jpg", "crop_002.png"]
+            for name in crop_names:
+                img = Image.new("RGB", (width, height), color=(100, 120, 140))
+                img.save(input_dir / name)
+
+            saved_paths = segmenter.segment_folder(input_dir, output_dir)
+
+            self.assertEqual(len(saved_paths), 2)
+            self.assertEqual(
+                [p.name for p in saved_paths], ["crop_001.png", "crop_002.png"]
+            )
+
+            for mask_path in saved_paths:
+                self.assertTrue(mask_path.is_file())
+                with Image.open(mask_path) as saved_img:
+                    self.assertEqual(saved_img.mode, "L")
+                    self.assertEqual(saved_img.size, (width, height))
+                    arr = np.asarray(saved_img)
+                    self.assertEqual(arr.dtype, np.uint8)
+                    self.assertTrue(set(np.unique(arr)).issubset({0, 255}))
+
+    @patch("aircraft_segmenter.segmenter.torch.cuda.is_available", return_value=False)
+    def test_cuda_falls_back_to_cpu_when_unavailable(
+        self, _mock_cuda: MagicMock
+    ) -> None:
+        raw_mask = np.zeros((32, 32), dtype=np.uint8)
+        segmenter = AircraftSegmenter(
+            device="cuda", predictor=_DummyPredictor(raw_mask)
+        )
+        self.assertEqual(segmenter.device.type, "cpu")
+
+    def test_clean_mask_handles_empty_mask(self) -> None:
+        empty = np.zeros((32, 32), dtype=np.uint8)
+        cleaned = clean_mask(empty, min_area=50, keep_largest=True)
+        self.assertEqual(cleaned.shape, (32, 32))
+        self.assertEqual(cleaned.dtype, np.uint8)
+        self.assertEqual(int(cleaned.sum()), 0)
+
+    def test_visualization_overlay_and_grid(self) -> None:
+        img = np.full((32, 32, 3), 100, dtype=np.uint8)
+        mask = np.zeros((32, 32), dtype=np.uint8)
+        mask[8:24, 8:24] = 255
+
+        blended = overlay_mask(img, mask, color=(0, 255, 0), alpha=0.5)
+        self.assertEqual(blended.shape, (32, 32, 3))
+        self.assertEqual(blended.dtype, np.uint8)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            grid_path = Path(tmp_dir) / "grid.png"
+            fig = plot_segmentation_grid(
+                [(img, mask)],
+                titles=["sample_1"],
+                cols=1,
+                save_path=grid_path,
+                show=False,
+            )
+            self.assertTrue(grid_path.is_file())
+            matplotlib.pyplot.close(fig)
+
+    def test_segment_crops_uses_exact_bbox_prompt_and_returns_metadata(self) -> None:
+        height, width = 60, 80
+        crop_img = np.full((height, width, 3), 150, dtype=np.uint8)
+        raw_mask = np.zeros((height, width), dtype=np.uint8)
+        raw_mask[10:50, 12:68] = 1
+
+        predictor = _DummyPredictor(raw_mask)
+        segmenter = AircraftSegmenter(
+            device="cpu",
+            use_center_point=True,
+            predictor=predictor,
+        )
+
+        crops = [
+            {
+                "crop_id": "125_aircraft_001",
+                "original_image": "125.jpg",
+                "image": crop_img,
+                "bbox": [10, 8, 70, 52],
+                "original_bbox": [110, 208, 170, 252],
+                "crop_coordinates": [100, 200, 180, 260],
+                "confidence": 0.91,
+                "label": "airplane",
+            }
+        ]
+
+        results = segmenter.segment_crops(crops)
+
+        self.assertEqual(len(results), 1)
+        res = results[0]
+        self.assertEqual(res["crop_id"], "125_aircraft_001")
+        self.assertEqual(res["mask"].shape, (height, width))
+        self.assertEqual(res["mask"].dtype, np.uint8)
+        self.assertTrue(set(np.unique(res["mask"])).issubset({0, 255}))
+        self.assertAlmostEqual(res["mask_score"], 0.98, places=5)
+
+        kwargs = predictor.last_predict_kwargs
+        np.testing.assert_allclose(kwargs["box"], [[10.0, 8.0, 70.0, 52.0]])
+        np.testing.assert_allclose(kwargs["point_coords"], [[40.0, 30.0]])
+        np.testing.assert_array_equal(kwargs["point_labels"], [1])
+
+    def test_save_segmentation_dataset_writes_crops_masks_and_json(self) -> None:
+        height, width = 40, 50
+        crop_img = np.full((height, width, 3), 90, dtype=np.uint8)
+        raw_mask = np.zeros((height, width), dtype=np.uint8)
+        raw_mask[5:35, 10:40] = 1
+
+        segmenter = AircraftSegmenter(
+            device="cpu", predictor=_DummyPredictor(raw_mask)
+        )
+        crops = [
+            {
+                "crop_id": "img1_aircraft_001",
+                "original_image": "img1.jpg",
+                "image": crop_img,
+                "bbox": [5, 5, 45, 35],
+                "original_bbox": [105, 105, 145, 135],
+                "crop_coordinates": [100, 100, 150, 140],
+                "confidence": 0.87,
+                "label": "aircraft",
+            }
+        ]
+        results = segmenter.segment_crops(crops)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            out_dir = Path(tmp_dir)
+            metadata_path = save_segmentation_dataset(results, out_dir)
+
+            self.assertEqual(metadata_path, out_dir / "metadata.json")
+            self.assertTrue(metadata_path.is_file())
+
+            saved_crop = out_dir / "crops" / "img1_aircraft_001.png"
+            saved_mask = out_dir / "masks" / "img1_aircraft_001.png"
+            self.assertTrue(saved_crop.is_file())
+            self.assertTrue(saved_mask.is_file())
+
+            with Image.open(saved_crop) as c_img:
+                self.assertEqual(c_img.mode, "RGB")
+                self.assertEqual(c_img.size, (width, height))
+            with Image.open(saved_mask) as m_img:
+                self.assertEqual(m_img.mode, "L")
+                self.assertEqual(m_img.size, (width, height))
+                m_arr = np.asarray(m_img)
+                self.assertTrue(set(np.unique(m_arr)).issubset({0, 255}))
+
+            with metadata_path.open("r", encoding="utf-8") as f:
+                records = json.load(f)
+
+            self.assertEqual(len(records), 1)
+            rec = records[0]
+            self.assertNotIn("image", rec)
+            self.assertNotIn("mask", rec)
+            self.assertEqual(rec["crop_id"], "img1_aircraft_001")
+            self.assertEqual(rec["original_image"], "img1.jpg")
+            self.assertEqual(rec["bbox"], [5, 5, 45, 35])
+            self.assertEqual(rec["original_bbox"], [105, 105, 145, 135])
+            self.assertEqual(rec["crop_coordinates"], [100, 100, 150, 140])
+            self.assertEqual(rec["confidence"], 0.87)
+            self.assertEqual(rec["label"], "aircraft")
+            self.assertEqual(rec["crop_path"], "crops/img1_aircraft_001.png")
+            self.assertEqual(rec["mask_path"], "masks/img1_aircraft_001.png")
+            self.assertAlmostEqual(rec["mask_score"], 0.98, places=5)
+
+
+if __name__ == "__main__":
+    unittest.main()
