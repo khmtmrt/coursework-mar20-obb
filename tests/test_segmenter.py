@@ -17,6 +17,7 @@ from aircraft_segmenter import (
     clean_mask,
     overlay_mask,
     plot_segmentation_grid,
+    remove_shadow_lab,
     save_segmentation_dataset,
 )
 
@@ -253,6 +254,59 @@ class TestAircraftSegmenter(unittest.TestCase):
             self.assertEqual(rec["crop_path"], "crops/img1_aircraft_001.png")
             self.assertEqual(rec["mask_path"], "masks/img1_aircraft_001.png")
             self.assertAlmostEqual(rec["mask_score"], 0.98, places=5)
+
+    def test_remove_shadow_lab_removes_dark_cast_shadow(self) -> None:
+        height, width = 80, 80
+        rgb_img = np.full((height, width, 3), 128, dtype=np.uint8)
+        rgb_img[10:45, 15:65] = 200  # bright aircraft
+        rgb_img[45:65, 15:65] = 25   # dark cast shadow
+
+        mask = np.zeros((height, width), dtype=np.uint8)
+        mask[10:65, 15:65] = 255
+
+        refined = remove_shadow_lab(rgb_img, mask)
+        self.assertEqual(refined.dtype, np.uint8)
+        self.assertTrue(np.all(refined[12:43, 17:63] == 255))
+        self.assertTrue(np.all(refined[47:63, 17:63] == 0))
+
+        raw_mask = (mask > 0).astype(np.uint8)
+        seg_with_shadow_removal = AircraftSegmenter(
+            device="cpu",
+            remove_shadows=True,
+            predictor=_DummyPredictor(raw_mask),
+        )
+        seg_without_shadow_removal = AircraftSegmenter(
+            device="cpu",
+            remove_shadows=False,
+            predictor=_DummyPredictor(raw_mask),
+        )
+        out_removed = seg_with_shadow_removal.segment(rgb_img)
+        out_kept = seg_without_shadow_removal.segment(rgb_img)
+        self.assertTrue(np.all(out_removed[47:63, 17:63] == 0))
+        self.assertTrue(np.all(out_kept[47:63, 17:63] == 255))
+
+    def test_remove_shadow_lab_preserves_uniformly_dark_aircraft(self) -> None:
+        height, width = 80, 80
+        rgb_img = np.full((height, width, 3), 140, dtype=np.uint8)
+        rgb_img[15:65, 15:65] = 45  # uniformly dark aircraft
+
+        mask = np.zeros((height, width), dtype=np.uint8)
+        mask[15:65, 15:65] = 255
+
+        refined = remove_shadow_lab(rgb_img, mask)
+        np.testing.assert_array_equal(refined, mask)
+
+    def test_remove_shadow_lab_fallback_when_over_trimmed(self) -> None:
+        height, width = 80, 80
+        rgb_img = np.full((height, width, 3), 128, dtype=np.uint8)
+        rgb_img[10:47, 10:70] = 20   # ~61.7% dark (> 55% removal threshold)
+        rgb_img[47:70, 10:70] = 200  # ~38.3% bright
+
+        mask = np.zeros((height, width), dtype=np.uint8)
+        mask[10:70, 10:70] = 255
+
+        refined = remove_shadow_lab(rgb_img, mask)
+        np.testing.assert_array_equal(refined, mask)
 
 
 if __name__ == "__main__":

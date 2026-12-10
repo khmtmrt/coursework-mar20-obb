@@ -8,7 +8,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from aircraft_segmenter.postprocessing import clean_mask
+from aircraft_segmenter.postprocessing import clean_mask, remove_shadow_lab
 
 
 class AircraftSegmenter:
@@ -30,6 +30,7 @@ class AircraftSegmenter:
         use_center_point: bool = False,
         min_mask_area: int = 50,
         keep_largest: bool = True,
+        remove_shadows: bool = True,
         predictor: Optional[Any] = None,
     ) -> None:
         """
@@ -47,6 +48,8 @@ class AircraftSegmenter:
                 prompt at the center of the crop.
             min_mask_area: Minimum connected component area for postprocessing.
             keep_largest: Whether postprocessing keeps only the largest component.
+            remove_shadows: Whether postprocessing removes dark cast shadows via
+                LAB lightness gating.
             predictor: Optional pre-initialized ``SAM2ImagePredictor`` instance
                 (useful for dependency injection and testing).
         """
@@ -60,6 +63,7 @@ class AircraftSegmenter:
         self.use_center_point = use_center_point
         self.min_mask_area = min_mask_area
         self.keep_largest = keep_largest
+        self.remove_shadows = remove_shadows
 
         if predictor is not None:
             self.predictor = predictor
@@ -207,6 +211,13 @@ class AircraftSegmenter:
         binary_mask = np.where(raw_mask > 0, 255, 0).astype(np.uint8)
 
         if apply_postprocessing:
+            if self.remove_shadows:
+                binary_mask = remove_shadow_lab(
+                    rgb_image,
+                    binary_mask,
+                    min_area=self.min_mask_area,
+                    keep_largest=self.keep_largest,
+                )
             binary_mask = clean_mask(
                 binary_mask,
                 min_area=self.min_mask_area,
