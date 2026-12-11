@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import cv2
 import matplotlib
 import numpy as np
 from PIL import Image
@@ -14,11 +15,17 @@ matplotlib.use("Agg")
 
 from aircraft_segmenter import (
     AircraftSegmenter,
+    apply_sharpening,
     clean_mask,
+    enhance_global_contrast,
+    enhance_saturation,
     overlay_mask,
     plot_segmentation_grid,
     remove_shadow_lab,
     save_segmentation_dataset,
+    sharpen_clahe_unsharp,
+    sharpen_kernel,
+    sharpen_unsharp_mask,
 )
 
 
@@ -307,6 +314,131 @@ class TestAircraftSegmenter(unittest.TestCase):
 
         refined = remove_shadow_lab(rgb_img, mask)
         np.testing.assert_array_equal(refined, mask)
+
+    def test_sharpening_methods_preserve_shape_dtype_and_increase_laplacian_var(
+        self,
+    ) -> None:
+        base = np.full((64, 80, 3), 80, dtype=np.uint8)
+        base[16:48, 20:60] = 200
+        base[24:40, 30:50] = 120
+        blurred = cv2.GaussianBlur(base, (7, 7), sigmaX=2.0)
+
+        base_var = float(
+            cv2.Laplacian(
+                cv2.cvtColor(blurred, cv2.COLOR_RGB2GRAY), cv2.CV_64F
+            ).var()
+        )
+
+        methods = [
+            ("unsharp_mask", sharpen_unsharp_mask(blurred)),
+            ("kernel", sharpen_kernel(blurred)),
+            ("clahe_unsharp", sharpen_clahe_unsharp(blurred)),
+        ]
+        for name, out in methods:
+            with self.subTest(method=name):
+                self.assertEqual(out.shape, blurred.shape)
+                self.assertEqual(out.dtype, np.uint8)
+                out_var = float(
+                    cv2.Laplacian(
+                        cv2.cvtColor(out, cv2.COLOR_RGB2GRAY), cv2.CV_64F
+                    ).var()
+                )
+                self.assertGreater(out_var, base_var)
+
+                dispatched = apply_sharpening(blurred, method=name)
+                np.testing.assert_array_equal(dispatched, out)
+
+    def test_apply_sharpening_none_and_invalid_method(self) -> None:
+        img = np.full((32, 32, 3), 120, dtype=np.uint8)
+        img[8:24, 8:24] = 210
+
+        unchanged = apply_sharpening(img, method=None)
+        np.testing.assert_array_equal(unchanged, img)
+        self.assertIsNot(unchanged, img)
+
+        with self.assertRaises(ValueError):
+            apply_sharpening(img, method="unknown_method")
+
+    def test_segmenter_with_sharpen_method_passes_sharpened_copy_to_predictor(
+        self,
+    ) -> None:
+        height, width = 64, 80
+        base = np.full((height, width, 3), 90, dtype=np.uint8)
+        base[16:48, 20:60] = 200
+        blurred = cv2.GaussianBlur(base, (7, 7), sigmaX=2.0)
+        original_copy = blurred.copy()
+
+        raw_mask = np.zeros((height, width), dtype=np.uint8)
+        raw_mask[16:48, 20:60] = 1
+
+        predictor = _DummyPredictor(raw_mask)
+        segmenter = AircraftSegmenter(
+            device="cpu",
+            sharpen_method="unsharp_mask",
+            sharpen_kwargs={"sigma": 1.0, "amount": 1.5},
+            predictor=predictor,
+        )
+
+        crops = [
+            {
+                "crop_id": "test_aircraft_001",
+                "original_image": "test.jpg",
+                "image": blurred,
+                "bbox": [10, 10, 70, 54],
+                "original_bbox": [10, 10, 70, 54],
+                "crop_coordinates": [0, 0, width, height],
+                "confidence": 0.95,
+                "label": "aircraft",
+            }
+        ]
+
+        results = segmenter.segment_crops(crops)
+
+        self.assertEqual(len(results), 1)
+        np.testing.assert_array_equal(results[0]["image"], original_copy)
+        np.testing.assert_array_equal(blurred, original_copy)
+
+        expected_sharpened = apply_sharpening(
+            original_copy, method="unsharp_mask", sigma=1.0, amount=1.5
+        )
+        np.testing.assert_array_equal(predictor.last_image, expected_sharpened)
+        self.assertFalse(np.array_equal(predictor.last_image, original_copy))
+
+    def test_enhance_global_contrast_and_saturation_boost(self) -> None:
+        img = np.full((32, 32, 3), 100, dtype=np.uint8)
+        img[8:24, 8:24] = [180, 120, 80]
+
+        contrast_out = enhance_global_contrast(img, alpha=1.25, beta=-15)
+        self.assertEqual(contrast_out.shape, img.shape)
+        self.assertEqual(contrast_out.dtype, np.uint8)
+        np.testing.assert_array_equal(
+            apply_sharpening(img, method="global_contrast"), contrast_out
+        )
+        self.assertFalse(np.array_equal(contrast_out, img))
+
+        sat_out = enhance_saturation(img, scale=1.4)
+        self.assertEqual(sat_out.shape, img.shape)
+        self.assertEqual(sat_out.dtype, np.uint8)
+        np.testing.assert_array_equal(
+            apply_sharpening(img, method="saturation_boost"), sat_out
+        )
+        self.assertFalse(np.array_equal(sat_out, img))
+
+        raw_mask = np.zeros((32, 32), dtype=np.uint8)
+        raw_mask[8:24, 8:24] = 1
+        for method_name, expected in [
+            ("global_contrast", contrast_out),
+            ("saturation_boost", sat_out),
+        ]:
+            with self.subTest(method=method_name):
+                predictor = _DummyPredictor(raw_mask)
+                seg = AircraftSegmenter(
+                    device="cpu",
+                    sharpen_method=method_name,
+                    predictor=predictor,
+                )
+                seg.segment(img)
+                np.testing.assert_array_equal(predictor.last_image, expected)
 
 
 if __name__ == "__main__":
