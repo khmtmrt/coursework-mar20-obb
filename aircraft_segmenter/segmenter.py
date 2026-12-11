@@ -9,6 +9,10 @@ import torch
 from PIL import Image
 
 from aircraft_segmenter.postprocessing import clean_mask, remove_shadow_lab
+from aircraft_segmenter.preprocessing import (
+    SUPPORTED_SHARPEN_METHODS,
+    apply_sharpening,
+)
 
 
 class AircraftSegmenter:
@@ -31,6 +35,8 @@ class AircraftSegmenter:
         min_mask_area: int = 50,
         keep_largest: bool = True,
         remove_shadows: bool = True,
+        sharpen_method: Optional[str] = None,
+        sharpen_kwargs: Optional[dict[str, Any]] = None,
         predictor: Optional[Any] = None,
     ) -> None:
         """
@@ -50,6 +56,11 @@ class AircraftSegmenter:
             keep_largest: Whether postprocessing keeps only the largest component.
             remove_shadows: Whether postprocessing removes dark cast shadows via
                 LAB lightness gating.
+            sharpen_method: Optional image sharpening method applied to a copy
+                of the crop before SAM2 encoding (``None``, ``"unsharp_mask"``,
+                ``"kernel"``, or ``"clahe_unsharp"``).
+            sharpen_kwargs: Optional keyword arguments passed to the selected
+                sharpening function.
             predictor: Optional pre-initialized ``SAM2ImagePredictor`` instance
                 (useful for dependency injection and testing).
         """
@@ -57,6 +68,14 @@ class AircraftSegmenter:
             raise ValueError("padding_ratio must be in [0.0, 0.45).")
         if min_mask_area < 0:
             raise ValueError("min_mask_area must be non-negative.")
+        if (
+            sharpen_method is not None
+            and sharpen_method not in SUPPORTED_SHARPEN_METHODS
+        ):
+            raise ValueError(
+                f"Unknown sharpening method '{sharpen_method}'. "
+                f"Expected None or one of {SUPPORTED_SHARPEN_METHODS}."
+            )
 
         self.device = self._select_device(device)
         self.padding_ratio = padding_ratio
@@ -64,6 +83,10 @@ class AircraftSegmenter:
         self.min_mask_area = min_mask_area
         self.keep_largest = keep_largest
         self.remove_shadows = remove_shadows
+        self.sharpen_method = sharpen_method
+        self.sharpen_kwargs: dict[str, Any] = (
+            dict(sharpen_kwargs) if sharpen_kwargs is not None else {}
+        )
 
         if predictor is not None:
             self.predictor = predictor
@@ -196,8 +219,18 @@ class AircraftSegmenter:
             width, height, box=box
         )
 
+        predictor_image = (
+            apply_sharpening(
+                rgb_image.copy(),
+                method=self.sharpen_method,
+                **self.sharpen_kwargs,
+            )
+            if self.sharpen_method is not None
+            else rgb_image
+        )
+
         with torch.inference_mode():
-            self.predictor.set_image(rgb_image)
+            self.predictor.set_image(predictor_image)
             masks, scores, _ = self.predictor.predict(
                 point_coords=point_coords,
                 point_labels=point_labels,
