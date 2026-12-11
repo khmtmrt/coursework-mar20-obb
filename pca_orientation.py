@@ -41,35 +41,65 @@ def _pick_nose_by_taper(
     return (min_pt, max_pt) if dist_min >= dist_max else (max_pt, min_pt)
 
 
-def extract_nose_tail_pca(
-    mask: np.ndarray,
-) -> tuple[tuple[float, float], tuple[float, float]]:
-    """Знаходить координати (x, y) носа та хвоста по масці через PCA."""
+def extract_axes_pca(mask: np.ndarray) -> dict[str, tuple[float, float]]:
+    """Будує дві перпендикулярні осі через PCA:
+    1) ніс-хвіст (головна вісь), 2) крило-крило (ортогональна вісь).
+    Усі точки лежать рівно на осях, що перетинаються в центроїді маски.
+    """
     mask_arr = np.asarray(mask)
     ys, xs = np.where(mask_arr > 0)
     if len(xs) < 2:
         raise ValueError("На масці недостатньо пікселів для побудови головної осі.")
 
     pts = np.column_stack((xs.astype(np.float64), ys.astype(np.float64)))
-    centered = pts - pts.mean(axis=0)
+    center = pts.mean(axis=0)
+    centered = pts - center
 
     cov = np.cov(centered, rowvar=False)
     eigvals, eigvecs = np.linalg.eigh(cov)
 
-    principal_axis = eigvecs[:, int(np.argmax(eigvals))]
-    principal_axis = principal_axis / np.linalg.norm(principal_axis)
+    main_axis = eigvecs[:, int(np.argmax(eigvals))]
+    main_axis = main_axis / np.linalg.norm(main_axis)
+    # Строго перпендикулярний вектор (поворот на 90°)
+    wing_axis = np.array([-main_axis[1], main_axis[0]])
 
-    projections = centered @ principal_axis
-    min_idx = int(np.argmin(projections))
-    max_idx = int(np.argmax(projections))
+    proj_main = centered @ main_axis
+    proj_wing = centered @ wing_axis
 
-    nose, tail = _pick_nose_by_taper(
+    # Ніс/хвіст визначаємо як раніше (по звуженню), потім проєктуємо на вісь
+    nose_raw, tail_raw = _pick_nose_by_taper(
         pts=pts,
-        projections=projections,
-        idx_a=min_idx,
-        idx_b=max_idx,
+        projections=proj_main,
+        idx_a=int(np.argmin(proj_main)),
+        idx_b=int(np.argmax(proj_main)),
     )
-    return (float(nose[0]), float(nose[1])), (float(tail[0]), float(tail[1]))
+    t_nose = float((nose_raw - center) @ main_axis)
+    t_tail = float((tail_raw - center) @ main_axis)
+    nose = center + main_axis * t_nose
+    tail = center + main_axis * t_tail
+
+    # Кінці крил: екстремуми вздовж ортогональної осі
+    wing_a = center + wing_axis * float(proj_wing.min())
+    wing_b = center + wing_axis * float(proj_wing.max())
+
+    def _t(p: np.ndarray) -> tuple[float, float]:
+        return float(p[0]), float(p[1])
+
+    return {
+        "center": _t(center),
+        "nose": _t(nose),
+        "tail": _t(tail),
+        "wing_a": _t(wing_a),
+        "wing_b": _t(wing_b),
+    }
+
+
+def extract_nose_tail_pca(
+    mask: np.ndarray,
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Зворотна сумісність: повертає лише ніс і хвіст."""
+    axes = extract_axes_pca(mask)
+    return axes["nose"], axes["tail"]
 
 
 def _prepare_base_image(item: dict, mask_uint8: np.ndarray) -> np.ndarray:
@@ -95,16 +125,23 @@ def _prepare_base_image(item: dict, mask_uint8: np.ndarray) -> np.ndarray:
 
 def draw_heading_visualization(
     base_image: np.ndarray,
-    nose: tuple[float, float],
-    tail: tuple[float, float],
+    axes: dict[str, tuple[float, float]],
     angle: float,
 ) -> np.ndarray:
-    """Малює вісь об'єкта, точки носа/хвоста та кут на зображенні."""
+    """Малює дві перпендикулярні осі, точки носа/хвоста/крил та кут."""
     vis = base_image.copy()
-    nose_pt = (int(round(nose[0])), int(round(nose[1])))
-    tail_pt = (int(round(tail[0])), int(round(tail[1])))
 
-    cv2.line(vis, tail_pt, nose_pt, (0, 0, 0), 2)
+    def _pt(p: tuple[float, float]) -> tuple[int, int]:
+        return int(round(p[0])), int(round(p[1]))
+
+    nose, tail = _pt(axes["nose"]), _pt(axes["tail"])
+    wa, wb = _pt(axes["wing_a"]), _pt(axes["wing_b"])
+
+    # Вісь 1: ніс-хвіст (червона, зі стрілкою на ніс)
+    cv2.line(vis, tail, nose, (0, 0, 255), 2)
+    # Вісь 2: крила (синя)
+    cv2.line(vis, wa, wb, (255, 0, 0), 2)
+
 
     return vis
 
@@ -131,15 +168,19 @@ def run_pca_on_results(
 
         mask_file = masks_dir / f"{sample_id}_mask.png"
         cv2.imwrite(str(mask_file), mask_uint8)
-
-        nose, tail = extract_nose_tail_pca(mask_uint8)
+        axes = extract_axes_pca(mask_uint8)
+        nose, tail = axes["nose"], axes["tail"]
+        wing_a, wing_b = axes["wing_a"], axes["wing_b"]
         angle = heading_degrees(nose, tail)
+
+        fuselage_len = float(np.hypot(nose[0] - tail[0], nose[1] - tail[1]))
+        wingspan = float(np.hypot(wing_a[0] - wing_b[0], wing_a[1] - wing_b[1]))
 
         base_img = _prepare_base_image(item, mask_uint8)
         if rgb_input and base_img.ndim == 3 and base_img.shape[2] == 3:
             base_img = cv2.cvtColor(base_img, cv2.COLOR_RGB2BGR)
 
-        vis = draw_heading_visualization(base_img, nose, tail, angle)
+        vis = draw_heading_visualization(base_img, axes, angle)
         vis_file = vis_dir / f"{sample_id}_heading.png"
         cv2.imwrite(str(vis_file), vis)
 
@@ -154,22 +195,23 @@ def run_pca_on_results(
                 "nose_y": round(nose[1], 2),
                 "tail_x": round(tail[0], 2),
                 "tail_y": round(tail[1], 2),
+                "wing_a_x": round(wing_a[0], 2),
+                "wing_a_y": round(wing_a[1], 2),
+                "wing_b_x": round(wing_b[0], 2),
+                "wing_b_y": round(wing_b[1], 2),
+                "length_px": round(fuselage_len, 2),
+                "wingspan_px": round(wingspan, 2),
                 "heading_deg": round(angle, 2),
             }
         )
 
     fieldnames = [
-        "index",
-        "sample_id",
-        "mask_score",
-        "mask_file",
-        "vis_file",
-        "nose_x",
-        "nose_y",
-        "tail_x",
-        "tail_y",
-        "heading_deg",
+        "index", "sample_id", "mask_score", "mask_file", "vis_file",
+        "nose_x", "nose_y", "tail_x", "tail_y",
+        "wing_a_x", "wing_a_y", "wing_b_x", "wing_b_y",
+        "length_px", "wingspan_px", "heading_deg",
     ]
+
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
