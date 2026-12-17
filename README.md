@@ -6,9 +6,11 @@
 
 Вихідний код у цьому репозиторії ліцензовано на умовах [ліцензії MIT](LICENSE).
 
-Під час розробки проєкту був використаний датасет MAR20, який ліцензовано згідно договору [[CC BY-NC 4.0]](https://creativecommons.org/licenses/by-nc/4.0/).
+Під час розробки проєкту був використаний публічно доступний датасет MAR20, який ліцензовано згідно договору [[CC BY-NC 4.0]](https://creativecommons.org/licenses/by-nc/4.0/).
 
-Наукова стаття:
+Вебсайт автора: https://gcheng-nwpu.github.io
+
+Відповідна наукова стаття:
 
 > Wenqi Yu, Gong Cheng, Meijun Wang, Yanqing Yao, Xingxing Xie, Xiwen Yao, and Junwei Han.
 > "MAR20: A Benchmark for Military Aircraft Recognition in Remote Sensing Images."
