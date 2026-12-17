@@ -111,7 +111,6 @@ class AircraftExtractionPipeline:
         pil_image = self._load_image(image)
 
         # Determine original image filename
-        # Determine original image filename
         if image_name is None:
             if isinstance(image, (str, Path)):
                 image_name = Path(image).name
